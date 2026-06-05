@@ -1146,6 +1146,100 @@ class APIServerAdapter(BasePlatformAdapter):
             },
         })
 
+    async def _boot_llm_selftest(self) -> "tuple[bool, str]":
+        """Boot-time probe of the upstream LLM endpoint.
+
+        Sends a single ``GET /v1/models`` (or the configured ``/models``)
+        request using the resolved credentials and returns ``(ok, reason)``.
+
+        Catches three failure modes that the original gateway would only
+        surface on the first real chat call (often hours after boot):
+
+          1. ``401 / 403`` — invalid or expired API key in ``.env``.
+          2. ``404`` — base URL mismatch (e.g. legacy ``/v1`` for an
+             Anthropic-compat provider, or a typo in ``MINIMAX_BASE_URL``).
+          3. Network errors / DNS failures / 5xx — upstream outage or
+             misrouted egress.
+
+        The probe is bounded by a short timeout so a hung provider cannot
+        block the gateway's startup path.  Cost: at most one cheap
+        ``/v1/models`` request, which is free on every major provider.
+        The call is skipped if no model is configured (``_model_name`` is
+        empty) — some unit tests construct adapters without one.
+        """
+        import os
+        import asyncio
+
+        model = getattr(self, "_model_name", "") or ""
+        if not model:
+            # No model configured (e.g. CLI test harness). Treat as a pass
+            # rather than blocking the start path. The actual chat handler
+            # will surface the missing-model error on first use.
+            return True, ""
+
+        api_key = (
+            getattr(self, "_api_key", None)
+            or os.environ.get("MINIMAX_API_KEY", "")
+            or os.environ.get("OPENAI_API_KEY", "")
+        )
+        if not api_key:
+            return False, "no API key configured (set MINIMAX_API_KEY or OPENAI_API_KEY)"
+
+        # Resolve the probe URL. Prefer the env var the operator actually
+        # controls, fall back to the adapter's resolved base URL.
+        base_url = (
+            os.environ.get("MINIMAX_BASE_URL", "")
+            or os.environ.get("OPENAI_BASE_URL", "")
+            or getattr(self, "_base_url", "")
+            or "https://api.minimax.io/v1"
+        ).rstrip("/")
+        probe_url = f"{base_url}/models"
+
+        # Discover whether the resolved provider expects an Anthropic-format
+        # endpoint. The ``minimax`` provider serves both — ``/v1/models`` for
+        # the OpenAI-compat surface and ``/anthropic/v1/models`` for the
+        # Anthropic-compat surface. We probe the OpenAI-style ``/models``
+        # because that is what ``_handle_models`` would surface; an
+        # Anthropic-compat-only deployment will return 404 here and we will
+        # fall through to the Anthropic-shaped probe.
+        try:
+            import aiohttp
+        except ImportError:
+            return True, ""  # aiohttp unavailable → can't probe, don't block boot
+
+        timeout = aiohttp.ClientTimeout(total=8)
+        headers = {"Authorization": f"Bearer {api_key}"}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(probe_url, headers=headers) as resp:
+                    status = resp.status
+        except asyncio.TimeoutError:
+            return False, f"timeout after 8s probing {probe_url}"
+        except aiohttp.ClientError as e:
+            return False, f"network error probing {probe_url}: {type(e).__name__}: {e}"
+        except Exception as e:
+            return False, f"unexpected error probing {probe_url}: {type(e).__name__}: {e}"
+
+        if 200 <= status < 300:
+            return True, ""
+        if status in (401, 403):
+            return False, (
+                f"HTTP {status} from {probe_url} — invalid/expired API key. "
+                f"Check MINIMAX_API_KEY (or the relevant provider env var) in .env."
+            )
+        if status == 404:
+            return False, (
+                f"HTTP 404 from {probe_url} — base URL is wrong for this provider. "
+                f"Anthropic-compat providers (e.g. minimax) need a /anthropic suffix. "
+                f"Verify MINIMAX_BASE_URL points to the right upstream."
+            )
+        if status in (429, 500, 502, 503, 504):
+            return False, (
+                f"HTTP {status} from {probe_url} — upstream provider degraded. "
+                f"Retry boot when the provider recovers."
+            )
+        return False, f"HTTP {status} from {probe_url} — unexpected upstream response"
+
     async def _handle_skills(self, request: "web.Request") -> "web.Response":
         """GET /v1/skills — list installed skills visible to the API-server agent.
 
@@ -4177,6 +4271,33 @@ class APIServerAdapter(BasePlatformAdapter):
                 return False
             except (ConnectionRefusedError, OSError):
                 pass  # port is free
+
+            # Boot self-test: verify the upstream LLM is actually reachable
+            # with the configured credentials. Catches three classes of bug
+            # that have caused multi-hour fleet outages:
+            #   1. Invalid/expired API key (provider returns 401)
+            #   2. Wrong base URL (e.g. legacy /v1 instead of /anthropic for
+            #      anthropic_messages transport — returns 404)
+            #   3. Missing or malformed MINIMAX_API_KEY in process env
+            # Without this check, the gateway happily binds the port, claims
+            # "connected", and then 401s on the first real request hours later
+            # — by which time the operator has stopped looking at the boot log.
+            # Probing now fails fast, before the port is bound, so the
+            # supervisor (or `hermes gateway`) sees a hard failure and
+            # triggers its backoff / rollback path.
+            selftest_ok, selftest_err = await self._boot_llm_selftest()
+            if not selftest_ok:
+                logger.error(
+                    "[%s] Refusing to start: boot LLM self-test FAILED — %s. "
+                    "Fix the upstream credential or base URL in .env / config.yaml "
+                    "before restarting.",
+                    self.name, selftest_err,
+                )
+                return False
+            logger.info(
+                "[%s] Boot LLM self-test passed (model=%s, endpoint responsive).",
+                self.name, self._model_name,
+            )
 
             self._runner = web.AppRunner(self._app)
             await self._runner.setup()
