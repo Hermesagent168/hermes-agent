@@ -1024,6 +1024,64 @@ class APIServerAdapter(BasePlatformAdapter):
         """GET /health — simple health check."""
         return web.json_response({"status": "ok", "platform": "hermes-agent"})
 
+    async def _handle_ws(self, request: "web.Request") -> "web.WebSocketResponse":
+        """GET /api/ws — WebSocket endpoint for Hermes Desktop clients.
+
+        Accepts the WebSocket upgrade, validates bearer token, and provides a
+        minimal JSON-RPC bridge so the Desktop can do basic liveness + chat
+        handshakes. Full TUI-gateway protocol proxying is a follow-up.
+        """
+        # Token auth: support Authorization header OR ?token= query param
+        token = None
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = request.query.get("token")
+        if self._api_key and token != self._api_key:
+            return web.json_response(
+                _openai_error("Invalid or missing API key", code="invalid_api_key"),
+                status=401,
+            )
+
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        logger.info("[%s] /api/ws connected from %s", self.name, request.remote)
+
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                # Minimal JSON-RPC: respond to "ping" with "pong", echo others.
+                try:
+                    import json as _json
+                    payload = _json.loads(msg.data)
+                except Exception:
+                    payload = {"raw": msg.data}
+
+                method = payload.get("method") if isinstance(payload, dict) else None
+                req_id = payload.get("id") if isinstance(payload, dict) else None
+
+                if method == "ping":
+                    await ws.send_json({"jsonrpc": "2.0", "id": req_id, "result": "pong"})
+                elif method == "health":
+                    await ws.send_json({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"status": "ok", "platform": "hermes-agent"},
+                    })
+                else:
+                    # Echo unknown methods so the client can detect liveness.
+                    await ws.send_json({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"echo": payload, "status": "ok"},
+                    })
+            elif msg.type == web.WSMsgType.ERROR:
+                logger.warning("[%s] /api/ws error: %s", self.name, ws.exception())
+                break
+
+        logger.info("[%s] /api/ws disconnected from %s", self.name, request.remote)
+        return ws
+
     async def _handle_health_detailed(self, request: "web.Request") -> "web.Response":
         """GET /health/detailed — rich status for cross-container dashboard probing.
 
@@ -4092,6 +4150,8 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/health", self._handle_health)
             self._app.router.add_get("/health/detailed", self._handle_health_detailed)
             self._app.router.add_get("/v1/health", self._handle_health)
+            self._app.router.add_get("/", self._handle_health)
+            self._app.router.add_get("/api/ws", self._handle_ws)
             self._app.router.add_get("/v1/models", self._handle_models)
             self._app.router.add_get("/v1/capabilities", self._handle_capabilities)
             self._app.router.add_get("/v1/skills", self._handle_skills)
